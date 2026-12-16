@@ -422,6 +422,179 @@ try {
   assert.deepEqual(layered.fullConfig.theme.radius, ["only"])
   assert.ok(layered.fullConfig.theme.shadow.includes("panel"))
 
+  // `@import "tailwindcss" prefix(tw)` sets the table prefix, handling other
+  // import modifiers without being fooled by `prefix(...)` inside quotes.
+  write(
+    "app/prefixed.css",
+    `@import "tailwindcss" source("../prefix(ignored)/src") layer(base) theme(static) prefix(tw);
+@theme {
+  --radius-card: 1.25rem;
+}
+`
+  )
+  write(
+    "src/Prefixed.tsx",
+    `const a = "tw:rounded-card tw:rounded-lg tw:p-4 tw:p-2 rounded-card rounded-lg p-4 p-2"`
+  )
+  const prefixed = await build({
+    cwd: dir,
+    css: "app/prefixed.css",
+    content: ["src/Prefixed.tsx"],
+    out: "prefixed.mjs",
+  })
+  assert.equal(prefixed.fullConfig.prefix, "tw")
+  const cnPrefixed = await load("prefixed.mjs")
+  const refPrefixed = extendTailwindMerge({
+    prefix: "tw",
+    extend: { theme: { radius: ["card"] } },
+  })
+  for (const input of [
+    "tw:rounded-card tw:rounded-lg",
+    "tw:p-4 tw:p-2",
+    "rounded-card rounded-lg",
+    "p-4 p-2",
+  ]) {
+    assert.equal(cnPrefixed(input), refPrefixed(input), `prefix: ${input}`)
+  }
+  assert.equal(cnPrefixed("tw:rounded-card tw:rounded-lg"), "tw:rounded-lg")
+  assert.equal(cnPrefixed("p-4 p-2"), "p-4 p-2")
+
+  // Quoted `prefix(...)` in `source(...)` does not set a prefix.
+  write(
+    "app/source-only.css",
+    `@import "tailwindcss" source("../prefix(fake)/src");\n`
+  )
+  const sourceOnly = await build({
+    cwd: dir,
+    css: "app/source-only.css",
+    full: true,
+    out: "source-only.mjs",
+  })
+  assert.equal(sourceOnly.fullConfig.prefix, undefined)
+
+  // Explicit config `prefix` takes precedence over CSS `prefix(...)`.
+  write("cn-prefix.config.mjs", `export default { prefix: "app" }`)
+  const configPrefix = await build({
+    cwd: dir,
+    css: "app/prefixed.css",
+    config: "cn-prefix.config.mjs",
+    full: true,
+    out: "config-prefix.mjs",
+  })
+  assert.equal(configPrefix.fullConfig.prefix, "app")
+  const cnConfigPrefix = await load("config-prefix.mjs")
+  assert.equal(cnConfigPrefix("app:p-4 app:p-2"), "app:p-2")
+  assert.equal(cnConfigPrefix("tw:p-4 tw:p-2"), "tw:p-4 tw:p-2")
+
+  write("cn-clear-prefix.config.mjs", `export default { prefix: "" }`)
+  const clearedPrefix = await build({
+    cwd: dir,
+    css: "app/prefixed.css",
+    config: "cn-clear-prefix.config.mjs",
+    full: true,
+    out: "cleared-prefix.mjs",
+  })
+  assert.equal(clearedPrefix.fullConfig.prefix, "")
+  assert.equal((await load("cleared-prefix.mjs"))("p-4 p-2"), "p-2")
+
+  // Multiple Tailwind imports with `prefix(...)` resolve last-wins in CSS
+  // cascade order.
+  write("app/prefix-early.css", `@import url("tailwindcss") prefix(early);\n`)
+  write(
+    "app/prefix-cascade-entry-wins.css",
+    `@import "./prefix-early.css";\n@import "tailwindcss/utilities" prefix(late);\n`
+  )
+  const cascadeEntryWins = await build({
+    cwd: dir,
+    css: "app/prefix-cascade-entry-wins.css",
+    full: true,
+    out: "prefix-cascade-entry-wins.mjs",
+  })
+  assert.equal(cascadeEntryWins.fullConfig.prefix, "late")
+
+  write("app/prefix-late.css", `@import "tailwindcss" prefix(late);\n`)
+  write(
+    "app/prefix-cascade-import-wins.css",
+    `@import "tailwindcss" prefix(early);\n@import "./prefix-late.css";\n`
+  )
+  const cascadeImportWins = await build({
+    cwd: dir,
+    css: "app/prefix-cascade-import-wins.css",
+    full: true,
+    out: "prefix-cascade-import-wins.mjs",
+  })
+  assert.equal(cascadeImportWins.fullConfig.prefix, "late")
+
+  // Fake `@import` inside CSS strings or rule blocks must not override prefix.
+  write(
+    "app/prefix-string-fake.css",
+    [
+      `@import "tailwindcss" prefix(tw);`,
+      `.note::before { content: '@import "tailwindcss" prefix(fake);'; }`,
+    ].join("\n")
+  )
+  const stringFake = await build({
+    cwd: dir,
+    css: "app/prefix-string-fake.css",
+    full: true,
+    out: "prefix-string-fake.mjs",
+  })
+  assert.equal(stringFake.fullConfig.prefix, "tw")
+
+  // Re-importing a stylesheet later in the cascade applies its prefix last.
+  write(
+    "app/prefix-repeated-import.css",
+    [
+      `@import "./prefix-early.css";`,
+      `@import "tailwindcss" prefix(mid);`,
+      `@import "./prefix-early.css";`,
+    ].join("\n")
+  )
+  const repeatedImport = await build({
+    cwd: dir,
+    css: "app/prefix-repeated-import.css",
+    full: true,
+    out: "prefix-repeated-import.mjs",
+  })
+  assert.equal(repeatedImport.fullConfig.prefix, "early")
+
+  // Nested `prefix(...)` inside `supports(...)` must not be treated as a
+  // top-level prefix modifier.
+  write(
+    "app/prefix-supports-nested.css",
+    `@import "tailwindcss" supports(--x: prefix(fake));\n`
+  )
+  const supportsNested = await build({
+    cwd: dir,
+    css: "app/prefix-supports-nested.css",
+    full: true,
+    out: "prefix-supports-nested.mjs",
+  })
+  assert.equal(supportsNested.fullConfig.prefix, undefined)
+
+  // Cyclic imports (`A -> B -> A`) must not cache an incomplete prefix for `B`
+  // when `B` is imported again later in the cascade.
+  write(
+    "app/prefix-cycle-a.css",
+    `@import "tailwindcss" prefix(early);\n@import "./prefix-cycle-b.css";\n`
+  )
+  write("app/prefix-cycle-b.css", `@import "./prefix-cycle-a.css";\n`)
+  write(
+    "app/prefix-cycle-entry.css",
+    [
+      `@import "./prefix-cycle-a.css";`,
+      `@import "tailwindcss" prefix(mid);`,
+      `@import "./prefix-cycle-b.css";`,
+    ].join("\n")
+  )
+  const cycleEntry = await build({
+    cwd: dir,
+    css: "app/prefix-cycle-entry.css",
+    full: true,
+    out: "prefix-cycle-entry.mjs",
+  })
+  assert.equal(cycleEntry.fullConfig.prefix, "early")
+
   // The builder rebuilds when a stylesheet it read changes.
   const builder = createBuilder({
     cwd: dir,

@@ -187,48 +187,181 @@ const resolveImport = (spec: string, from: string) => {
   }
 }
 
-const importSpecs = (css: string) =>
-  Array.from(
-    css.matchAll(/@import\s+(?:url\(\s*)?["']([^"']+)["']/g),
-    (match) => match[1]
-  )
+// Extract top-level `prefix(...)` modifiers from an `@import` tail, ignoring
+// quoted strings and nested function arguments such as `supports(...)`.
+const extractTopLevelPrefix = (tail: string) => {
+  let prefix: string | undefined
+  let paren = 0
+  let i = 0
+  const n = tail.length
+  while (i < n) {
+    const ch = tail[i]
+    if (ch === '"' || ch === "'") {
+      i++
+      while (i < n && tail[i] !== ch) {
+        if (tail[i] === "\\") i++
+        i++
+      }
+      i++
+      continue
+    }
+    if (
+      paren === 0 &&
+      tail.slice(i, i + 7).toLowerCase() === "prefix(" &&
+      (i === 0 || !/[\w-]/.test(tail[i - 1]))
+    ) {
+      const start = i + 7
+      let j = start
+      while (j < n && tail[j] !== ")" && tail[j] !== "(") j++
+      if (tail[j] === ")") {
+        const inner = tail.slice(start, j).trim()
+        if (inner && !/[\s()'"]/.test(inner)) {
+          prefix = inner
+        }
+        i = j + 1
+        continue
+      }
+    }
+    if (ch === "(") paren++
+    else if (ch === ")" && paren > 0) paren--
+    i++
+  }
+  return prefix
+}
+
+// Each top-level `@import` statement: its specifier and, for Tailwind imports,
+// any top-level `prefix(...)` modifier outside quoted strings.
+const parseImports = (css: string) => {
+  const imports: { spec: string; prefix?: string }[] = []
+  const stmtRe =
+    /^@import\s+(?:url\(\s*)?(["'])((?:\\[\s\S]|(?!\1)[^\\])*)\1(?:\s*\))?([\s\S]*)$/
+  let depth = 0
+  let i = 0
+  const n = css.length
+  while (i < n) {
+    const ch = css[i]
+    if (ch === '"' || ch === "'") {
+      i++
+      while (i < n && css[i] !== ch) {
+        if (css[i] === "\\") i++
+        i++
+      }
+      i++
+      continue
+    }
+    if (ch === "{") {
+      depth++
+      i++
+      continue
+    }
+    if (ch === "}") {
+      if (depth > 0) depth--
+      i++
+      continue
+    }
+    if (
+      depth === 0 &&
+      ch === "@" &&
+      css.slice(i, i + 7).toLowerCase() === "@import" &&
+      /\s/.test(css[i + 7] ?? "")
+    ) {
+      const start = i
+      while (i < n) {
+        const c = css[i]
+        if (c === '"' || c === "'") {
+          i++
+          while (i < n && css[i] !== c) {
+            if (css[i] === "\\") i++
+            i++
+          }
+          i++
+          continue
+        }
+        if (c === ";" || c === "{") break
+        i++
+      }
+      if (css[i] !== "{") {
+        const match = css.slice(start, i).match(stmtRe)
+        if (match) {
+          const spec = match[2]
+          const prefix =
+            spec === "tailwindcss" || spec.startsWith("tailwindcss/")
+              ? extractTopLevelPrefix(match[3])
+              : undefined
+          imports.push({ spec, prefix })
+        }
+      }
+      if (css[i] === ";") i++
+      continue
+    }
+    i++
+  }
+  return imports
+}
 
 /**
- * The theme scales declared in stylesheets and the files they import, as a
- * config extension: declared names under `extend`, and scales reset with
- * `--<namespace>-*: initial` under `override`. Also returns every file read,
- * so a watcher can rebuild when one changes.
+ * The theme scales and `prefix(...)` declared in stylesheets and the files
+ * they import, as a config extension: declared names under `extend`, and
+ * scales reset with `--<namespace>-*: initial` under `override`. Also returns
+ * every file read, so a watcher can rebuild when one changes.
  */
 export const themeFromCss = (entries: readonly string[]) => {
   const trees = entries.map((file) => {
     const entry = resolve(file)
     const files: string[] = []
     const declarations: [string, string][] = []
+    // Last-wins in CSS cascade order when multiple Tailwind imports set a prefix.
+    const visiting = new Set<string>()
+    const parsed = new Map<
+      string,
+      {
+        imports: { spec: string; prefix?: string }[]
+        declarations: [string, string][]
+      }
+    >()
+    let prefix: string | undefined
     const visit = (path: string) => {
-      if (files.includes(path)) {
+      if (visiting.has(path)) {
         return
       }
-      files.push(path)
-      let css
-      try {
-        css = stripComments(readFileSync(path, "utf8"))
-      } catch (err) {
-        throw new Error(
-          `cannot read css ${path === entry ? path : `${path} (imported from ${entry})`}: ${(err as Error).message}`,
-          { cause: err }
-        )
+      visiting.add(path)
+      let data = parsed.get(path)
+      const firstVisit = !data
+      if (!data) {
+        files.push(path)
+        let css
+        try {
+          css = stripComments(readFileSync(path, "utf8"))
+        } catch (err) {
+          visiting.delete(path)
+          throw new Error(
+            `cannot read css ${path === entry ? path : `${path} (imported from ${entry})`}: ${(err as Error).message}`,
+            { cause: err }
+          )
+        }
+        data = {
+          imports: parseImports(css),
+          declarations: themeDeclarations(css),
+        }
+        parsed.set(path, data)
       }
       // Imports come first in the cascade.
-      for (const spec of importSpecs(css)) {
-        const target = resolveImport(spec, path)
+      for (const imp of data.imports) {
+        if (imp.prefix !== undefined) {
+          prefix = imp.prefix
+        }
+        const target = resolveImport(imp.spec, path)
         if (target) {
           visit(target)
         }
       }
-      declarations.push(...themeDeclarations(css))
+      if (firstVisit) {
+        declarations.push(...data.declarations)
+      }
+      visiting.delete(path)
     }
     visit(entry)
-    return { files, declarations }
+    return { files, declarations, prefix }
   })
 
   // An entry another entry imports is read in that entry's cascade, where
@@ -245,9 +378,13 @@ export const themeFromCss = (entries: readonly string[]) => {
   // Whether a tree declares a bare `--spacing`, the multiplier behind
   // `p-4`, after its last spacing reset.
   let multiplier = false
+  let prefix: string | undefined
   for (const tree of trees) {
     if (partial(tree)) {
       continue
+    }
+    if (tree.prefix !== undefined) {
+      prefix = tree.prefix
     }
     const declared = new Map<string, Set<string>>()
     let spacing = false
@@ -321,6 +458,9 @@ export const themeFromCss = (entries: readonly string[]) => {
     override.spacing.unshift("px", ...(multiplier ? [{ $v: "isNumber" }] : []))
   }
   const extension: ConfigExtension = {}
+  if (prefix !== undefined) {
+    extension.prefix = prefix
+  }
   if (Object.keys(extend).length) {
     extension.extend = { theme: extend }
   }
