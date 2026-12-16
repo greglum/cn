@@ -249,23 +249,129 @@ export const createContentMatcher = (
 
 // ---- candidate extraction (over-approximation is safe: unknown tokens only
 // classify as "not a Tailwind class"; missing tokens are the danger) ---------
-const CANDIDATE_RE = /[^<>"'`\s]*[^<>"'`\s:]/g
+const CANDIDATE_RE = /[^\s"'`<>]+/g
+
+const isWhitespaceOrBacktick = (code: number) =>
+  code === 32 ||
+  (code >= 9 && code <= 13) ||
+  code === 96 ||
+  (code >= 160 && /\s/.test(String.fromCharCode(code)))
+
+const isQuoteValuePrefix = (text: string, i: number, inCssValue: boolean) => {
+  const prev = text.charCodeAt(i - 1)
+  if (prev === 61 || prev === 58 || prev === 95) return true
+  if (prev === 44 || prev === 40) return inCssValue
+  if (prev === 91) return i >= 2 && text.charCodeAt(i - 2) === 45
+  return false
+}
+
+const isBracketPrefix = (code: number) =>
+  code === 45 ||
+  code === 58 ||
+  code === 47 ||
+  code === 33 ||
+  code === 42 ||
+  code === 64
 
 /**
  * Add every class-name candidate in `text` to `into`. Returns the number of
  * candidates skipped for exceeding the length cap.
  */
 export const extractTokens = (text: string, into: Set<string>) => {
-  const matches = text.match(CANDIDATE_RE)
-  if (!matches) return 0
   let skippedLong = 0
-  for (const m of matches) {
-    if (m.length === 0) continue
-    if (m.length > MAX_TOKEN_LENGTH) {
+  CANDIDATE_RE.lastIndex = 0
+  for (let m = CANDIDATE_RE.exec(text); m; m = CANDIDATE_RE.exec(text)) {
+    let tok = m[0]
+    while (tok.endsWith(":")) tok = tok.slice(0, -1)
+    if (!tok) continue
+    if (tok.length > MAX_TOKEN_LENGTH) {
       skippedLong++
       continue
     }
-    into.add(m)
+    into.add(tok)
+  }
+
+  // Pass 2: add candidates that contain quoted segments inside `[...]`
+  // (e.g. `data-[state='open']:p-2`, `[[data-state='open']_&]:px-4`,
+  // `before:content-['>']`), which `CANDIDATE_RE` splits at quotes/angles.
+  if (!text.includes("[")) return skippedLong
+
+  const n = text.length
+  let i = 0
+  while (i < n) {
+    let code = text.charCodeAt(i)
+    if (
+      code === 34 ||
+      code === 39 ||
+      code === 60 ||
+      code === 62 ||
+      isWhitespaceOrBacktick(code)
+    ) {
+      i++
+      continue
+    }
+    const start = i
+    let depth = 0
+    let startedAfterPrefix = false
+    let hasBracketColon = false
+    let quote = 0
+    let hasQuotedBracket = false
+    while (i < n) {
+      code = text.charCodeAt(i)
+      if (isWhitespaceOrBacktick(code)) break
+      if (depth === 0) {
+        if (code === 34 || code === 39 || code === 60 || code === 62) break
+        if (
+          code === 91 &&
+          ((i === start &&
+            text.charCodeAt(i + 1) !== 34 &&
+            text.charCodeAt(i + 1) !== 39 &&
+            text.charCodeAt(i + 1) !== 123) ||
+            (i > start && isBracketPrefix(text.charCodeAt(i - 1))))
+        ) {
+          depth = 1
+          startedAfterPrefix = i > start && text.charCodeAt(i - 1) === 45
+          hasBracketColon = false
+        }
+        i++
+      } else if (code === 92) {
+        const next = text.charCodeAt(i + 1)
+        if (i + 1 < n && !isWhitespaceOrBacktick(next)) {
+          if (next === 34 || next === 39) hasQuotedBracket = true
+          i += 2
+        } else {
+          i++
+        }
+      } else if (quote !== 0) {
+        if (code === quote) quote = 0
+        i++
+      } else if (code === 34 || code === 39) {
+        if (
+          !isQuoteValuePrefix(text, i, hasBracketColon || startedAfterPrefix)
+        ) {
+          break
+        }
+        quote = code
+        hasQuotedBracket = true
+        i++
+      } else {
+        if (code === 123 || code === 125 || code === 63) break
+        if (code === 58) hasBracketColon = true
+        if (code === 91) depth++
+        else if (code === 93) depth--
+        i++
+      }
+    }
+    if (hasQuotedBracket && depth === 0 && quote === 0) {
+      let end = i
+      while (end > start && text.charCodeAt(end - 1) === 58) end--
+      const len = end - start
+      if (len > MAX_TOKEN_LENGTH) {
+        skippedLong++
+      } else if (len > 0) {
+        into.add(text.slice(start, end))
+      }
+    }
   }
   return skippedLong
 }

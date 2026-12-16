@@ -15,7 +15,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { build } from "cn/build"
+import { build, extractTokens } from "cn/build"
 import { createCn } from "cn/engine"
 import { twMerge as ref } from "tailwind-merge"
 
@@ -570,6 +570,154 @@ try {
       checked.status === 0,
       `${errors.length} errors\n${checked.stdout.split("\n").slice(0, 6).join("\n")}`
     )
+  }
+
+  // ---- quoted arbitrary variants and values in content scans -----------------
+  {
+    const tokens = new Set()
+    const skipped = extractTokens(
+      [
+        `<div class="data-[state='open']:p-2 p-4"></div>`,
+        `const a = 'aria-[label="close"]:bg-red-500 text-sm'`,
+        `const b = "aria-[label=\\"close\\"]:bg-red-500 px-3"`,
+        `const c = "content-['it\\'s'] data-[state='a\\"b']:py-2"`,
+        `const d = "[&[data-state='open']]:underline"`,
+        `const e = "before:content-['>'] [&>span[data-state='open']]:p-2"`,
+        `cn(["mt-2","mb-4"])`,
+        `cn([ok&&"pt-2","pb-4"])`,
+        `cn([ok&&"data-[state='active']:px-2","pb-6"])`,
+        `cn([ok&&"pt-6",${'"x",'.repeat(2200)}"pb-8"])`,
+        `const classes = [ok&&"data-[state='ready']:px-4","pb-10"]`,
+        `const big = [ok&&"pt-10",${'"x",'.repeat(2200)}"pb-12"]`,
+        `cn(\n[ok&&"data-[state='open']:py-4","pl-6"]\n)`,
+        `const wrapped = [cn("data-[state='done']:px-6"), "bg-[url('a.png')]"]`,
+        `const bigCalls = [${'cn("x"),'.repeat(1110)}cn("pr-12")]`,
+        `const rows = [{className:"data-[state='open']:px-4"}]`,
+        `const bigRows = [${'{className:"x"},'.repeat(530)}{className:"pr-16"}]`,
+        `[["data-[state='nested']:px-8","mb-6"]]`,
+        `const attrSel = "[[data-state='open']_&]:px-4"`,
+        `const compound = "before:content-[attr(data-label)_'!']"`,
+        `const fallback = "before:content-[var(--label,'fallback')] [font-family:'Open_Sans','Noto_Sans']"`,
+        `const arrAfterIdent = [base,"data-[state='after-ident']:p-3"]`,
+        `const arrCallArg = [cn(base,"data-[state='call-arg']:p-5")]`,
+        `const imgSet = "[background-image:image-set('hero.png'_1x,'hero2.png'_2x)] font-['Open_Sans','Noto_Sans']"`,
+        `const objColon = {classes:[base,"data-[state='obj-colon']:p-2"]}`,
+        `cn(ok?other:[base,"data-[state='ternary-colon']:p-2"])`,
+        `[${'["x"],'.repeat(1405)}["pr-20"]]`,
+        `[${'ok?foo:"x",'.repeat(800)}ok?foo:"pr-24"]`,
+        `cn(["ml-2", "mr-4"])`,
+        `const broken = "foo[bar"+"gap-2" + "gap-4"`,
+      ].join("\n"),
+      tokens
+    )
+    expect("quoted-extract-skipped-0", skipped === 0, `skipped=${skipped}`)
+    for (const want of [
+      "data-[state='open']:p-2",
+      "p-4",
+      'aria-[label="close"]:bg-red-500',
+      "text-sm",
+      'aria-[label=\\"close\\"]:bg-red-500',
+      "px-3",
+      "content-['it\\'s']",
+      `data-[state='a\\"b']:py-2`,
+      "[&[data-state='open']]:underline",
+      "before:content-['>']",
+      "[&>span[data-state='open']]:p-2",
+      "mt-2",
+      "mb-4",
+      "pt-2",
+      "pb-4",
+      "data-[state='active']:px-2",
+      "pb-6",
+      "pt-6",
+      "pb-8",
+      "data-[state='ready']:px-4",
+      "pb-10",
+      "pt-10",
+      "pb-12",
+      "data-[state='open']:py-4",
+      "pl-6",
+      "data-[state='done']:px-6",
+      "bg-[url('a.png')]",
+      "pr-12",
+      "data-[state='open']:px-4",
+      "pr-16",
+      "data-[state='nested']:px-8",
+      "[[data-state='open']_&]:px-4",
+      "before:content-[attr(data-label)_'!']",
+      "before:content-[var(--label,'fallback')]",
+      "[font-family:'Open_Sans','Noto_Sans']",
+      "data-[state='after-ident']:p-3",
+      "data-[state='call-arg']:p-5",
+      "[background-image:image-set('hero.png'_1x,'hero2.png'_2x)]",
+      "font-['Open_Sans','Noto_Sans']",
+      "data-[state='obj-colon']:p-2",
+      "data-[state='ternary-colon']:p-2",
+      "mb-6",
+      "pr-20",
+      "pr-24",
+      "ml-2",
+      "mr-4",
+      "gap-2",
+      "gap-4",
+    ]) {
+      expect(`quoted-extract ${want}`, tokens.has(want), `missing ${want}`)
+    }
+    expect(
+      "quoted-extract-no-outer-delim",
+      !tokens.has(`class="data-[state='open']:p-2`) &&
+        !tokens.has(`"data-[state='open']:p-2`),
+      "outer delimiter leaked into token"
+    )
+
+    const limitTokens = new Set()
+    const prefix = "data-[state='"
+    const suffix = "']:p-2"
+    const exact =
+      prefix + "a".repeat(8192 - prefix.length - suffix.length) + suffix
+    const over =
+      prefix + "b".repeat(8193 - prefix.length - suffix.length) + suffix
+    const limitSkipped = extractTokens(`"${exact}" "${over}"`, limitTokens)
+    expect(
+      "quoted-length-limit-exact",
+      limitTokens.has(exact),
+      `exact length ${exact.length} missing`
+    )
+    expect(
+      "quoted-length-limit-over",
+      !limitTokens.has(over) && limitSkipped === 1,
+      `over length ${over.length}, skipped=${limitSkipped}`
+    )
+
+    const quotedDir = join(dir, "quoted")
+    mkdirSync(quotedDir, { recursive: true })
+    writeFileSync(
+      join(quotedDir, "view.html"),
+      `<div class="data-[state='open']:p-2"></div>`
+    )
+    writeFileSync(
+      join(quotedDir, "widget.tsx"),
+      [
+        `export const a = 'aria-[label="close"]:bg-red-500'`,
+        `export const b = "data-[kind=\\"warn\\"]:underline"`,
+      ].join("\n")
+    )
+    await build({ cwd: quotedDir, out: "tables-quoted.mjs" })
+    const tQuoted = (
+      await import(pathToFileURL(join(quotedDir, "tables-quoted.mjs")).href)
+    ).default
+    const cnQuoted = createCn(tQuoted)
+    for (const s of [
+      "data-[state='open']:p-2 data-[state='open']:p-4",
+      'aria-[label="close"]:bg-red-500 aria-[label="close"]:bg-blue-500',
+      'data-[kind="warn"]:underline data-[kind="warn"]:no-underline',
+    ]) {
+      expect(
+        "quoted-build-parity",
+        cnQuoted(s) === ref(s),
+        `${JSON.stringify(s)} -> ${JSON.stringify(cnQuoted(s))} vs ${JSON.stringify(ref(s))}`
+      )
+    }
   }
 } finally {
   rmSync(dir, { recursive: true, force: true })
